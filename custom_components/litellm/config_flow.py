@@ -32,6 +32,7 @@ from homeassistant.helpers.selector import (
 from .const import (
     CONF_PROMPT,
     DOMAIN,
+    OPENCODE_SESSION_ID,
     PLACEHOLDER_API_KEY,
     RECOMMENDED_CONVERSATION_OPTIONS,
 )
@@ -66,6 +67,7 @@ async def _get_models(hass: HomeAssistant, url: str, api_key: str | None) -> lis
         base_url=url,
         api_key=api_key or PLACEHOLDER_API_KEY,
         http_client=get_async_client(hass),
+        default_headers={"x-opencode-session": OPENCODE_SESSION_ID},
     )
     try:
         return [

@@ -12,6 +12,11 @@ LOGGER = logging.getLogger(__package__)
 # non-empty API key, so we send a placeholder when the user did not provide one.
 PLACEHOLDER_API_KEY = "sk-no-key-required"
 
+# OpenCode Go rejects any request without an x-opencode-session header, and
+# other OpenAI-compatible providers ignore the extra header. One stable id for
+# all Home Assistant traffic keeps routing and prompt caching consistent.
+OPENCODE_SESSION_ID = "home-assistant"
+
 RECOMMENDED_CONVERSATION_OPTIONS = {
     CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
     CONF_PROMPT: llm.DEFAULT_INSTRUCTIONS_PROMPT,
