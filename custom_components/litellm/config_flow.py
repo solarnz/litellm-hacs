@@ -147,6 +147,7 @@ class LiteLLMConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return subentries supported by this handler."""
         return {
             "conversation": ConversationFlowHandler,
+            "ai_task_data": DataFlowHandler,
             "ai_task_evaluate": EvaluationFlowHandler,
             "stt": STTFlowHandler,
             "tts": TTSFlowHandler,
@@ -625,3 +626,12 @@ class EvaluationFlowHandler(LiteLLMSubentryFlowHandler):
                 }
             ),
         )
+
+
+class DataFlowHandler(EvaluationFlowHandler):
+    """Handle AI task data generation subentry flow.
+
+    It only asks for a model, like the evaluation flow.
+    """
+
+    model_modes = frozenset({"chat", "responses"})

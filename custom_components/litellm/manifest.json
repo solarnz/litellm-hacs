@@ -7,9 +7,11 @@
   "config_flow": true,
   "connectivity": ["cloud", "network"],
   "dependencies": ["conversation"],
-  "documentation": "https://www.home-assistant.io/integrations/litellm",
+  "documentation": "https://github.com/solarnz/litellm-hacs",
   "integration_type": "service",
   "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/solarnz/litellm-hacs/issues",
   "quality_scale": "bronze",
-  "requirements": ["openai==3.26.0"]
+  "requirements": ["openai>=3.26.0"],
+  "version": "2026.12.4.1"
 }

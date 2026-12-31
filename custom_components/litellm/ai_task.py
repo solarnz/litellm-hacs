@@ -1,6 +1,7 @@
 """AI task support for LiteLLM."""
 
 import base64
+from json import JSONDecodeError
 from typing import override
 
 from openai import (
@@ -18,6 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.json import json_dumps
+from homeassistant.util.json import json_loads
 
 from .coordinator import LiteLLMConfigEntry
 from .entity import LiteLLMEntity
@@ -36,6 +38,11 @@ async def async_setup_entry(
     for subentry in config_entry.get_subentries_of_type("ai_task_evaluate"):
         async_add_entities(
             [LiteLLMEvaluationEntity(config_entry, subentry)],
+            config_subentry_id=subentry.subentry_id,
+        )
+    for subentry in config_entry.get_subentries_of_type("ai_task_data"):
+        async_add_entities(
+            [LiteLLMDataEntity(config_entry, subentry)],
             config_subentry_id=subentry.subentry_id,
         )
 
@@ -202,3 +209,39 @@ class LiteLLMEvaluationEntity(LiteLLMEntity, ai_task.AITaskEntity):
                 f"LiteLLM returned no answer for {', '.join(sorted(missing))}"
             )
         return ai_task.EvaluationTaskResult(answers=answers)
+
+
+class LiteLLMDataEntity(LiteLLMEntity, ai_task.AITaskEntity):
+    """LiteLLM AI task data generation entity."""
+
+    _attr_name = None
+    _attr_supported_features = (
+        ai_task.AITaskEntityFeature.GENERATE_DATA
+        | ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
+    )
+
+    @override
+    async def _async_generate_data(
+        self, task: ai_task.GenDataTask, chat_log: conversation.ChatLog
+    ) -> ai_task.GenDataTaskResult:
+        """Generate data with the chat completions endpoint."""
+        await self._async_handle_chat_log(chat_log, task.name, task.structure)
+
+        content = chat_log.content[-1]
+        if not isinstance(content, conversation.AssistantContent):
+            raise HomeAssistantError(
+                "Last content in chat log is not an AssistantContent"
+            )
+
+        text = content.content or ""
+        if not task.structure:
+            return ai_task.GenDataTaskResult(
+                conversation_id=chat_log.conversation_id, data=text
+            )
+        try:
+            data = json_loads(text)
+        except JSONDecodeError as err:
+            raise HomeAssistantError("Error with LiteLLM structured response") from err
+        return ai_task.GenDataTaskResult(
+            conversation_id=chat_log.conversation_id, data=data
+        )

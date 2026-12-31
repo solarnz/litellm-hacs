@@ -1,12 +1,14 @@
 """Base entity for LiteLLM."""
 
+import base64
 from collections.abc import AsyncGenerator, Callable
 import json
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import openai
 from openai.types.chat import (
     ChatCompletionAssistantMessageParam,
+    ChatCompletionContentPartParam,
     ChatCompletionFunctionToolParam,
     ChatCompletionMessage,
     ChatCompletionMessageFunctionToolCallParam,
@@ -16,8 +18,9 @@ from openai.types.chat import (
     ChatCompletionUserMessageParam,
 )
 from openai.types.chat.chat_completion_message_function_tool_call_param import Function
-from openai.types.shared_params import FunctionDefinition
-from probatio import to_openapi
+from openai.types.shared_params import FunctionDefinition, ResponseFormatJSONSchema
+from openai.types.shared_params.response_format_json_schema import JSONSchema
+from probatio import Schema, to_openapi
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
@@ -26,11 +29,33 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, llm
 from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import slugify
 
 from .const import DOMAIN, LOGGER
 from .coordinator import LiteLLMConfigEntry, LiteLLMDataUpdateCoordinator
+from .schema import adjust_schema
 
 MAX_TOOL_ITERATIONS = 10
+
+
+def _format_structured_output(
+    name: str, schema: Schema, llm_api: llm.APIInstance | None
+) -> JSONSchema:
+    """Format the schema for the structured output response format."""
+    result_schema = to_openapi(
+        schema,
+        custom_serializer=(
+            llm_api.custom_serializer if llm_api else llm.selector_serializer
+        ),
+        openapi_version="3.1.0",
+    )
+    adjust_schema(result_schema)
+    return {
+        # Providers only accept letters, digits, `_` and `-`, up to 64 characters
+        "name": slugify(name)[:64] or "response",
+        "strict": True,
+        "schema": result_schema,
+    }
 
 
 def _format_tool(
@@ -125,6 +150,38 @@ async def _transform_response(
     yield data
 
 
+def _read_attachments(
+    attachments: list[conversation.Attachment],
+) -> list[ChatCompletionContentPartParam]:
+    """Read the image and PDF attachments as base64 content parts."""
+    content: list[ChatCompletionContentPartParam] = []
+    for attachment in attachments:
+        mime_type = attachment.mime_type.partition(";")[0].strip().lower()
+        if mime_type != "application/pdf" and not mime_type.startswith("image/"):
+            raise HomeAssistantError(
+                "LiteLLM only supports image and PDF attachments; "
+                f"received {attachment.mime_type}"
+            )
+        try:
+            encoded = base64.b64encode(attachment.path.read_bytes()).decode("ascii")
+        except OSError as err:
+            raise HomeAssistantError(
+                f"Unable to read attachment `{attachment.path}`"
+            ) from err
+        url = f"data:{mime_type};base64,{encoded}"
+        if mime_type == "application/pdf":
+            # OpenAI models reject a PDF that is sent as an `image_url`
+            content.append(
+                {
+                    "type": "file",
+                    "file": {"filename": attachment.path.name, "file_data": url},
+                }
+            )
+            continue
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    return content
+
+
 class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
     """Base entity for LiteLLM."""
 
@@ -146,6 +203,8 @@ class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
     async def _async_handle_chat_log(
         self,
         chat_log: conversation.ChatLog,
+        structure_name: str | None = None,
+        structure: Schema | None = None,
     ) -> None:
         """Generate an answer for the chat log."""
         model_args = {
@@ -168,6 +227,25 @@ class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
             for content in chat_log.content
             if (m := _convert_content_to_chat_message(content))
         ]
+
+        last_content = chat_log.content[-1]
+        if last_content.role == "user" and last_content.attachments:
+            model_args["messages"][-1]["content"] = [
+                {"type": "text", "text": last_content.content},
+                *await self.hass.async_add_executor_job(
+                    _read_attachments, last_content.attachments
+                ),
+            ]
+
+        if structure:
+            if TYPE_CHECKING:
+                assert structure_name is not None
+            model_args["response_format"] = ResponseFormatJSONSchema(
+                type="json_schema",
+                json_schema=_format_structured_output(
+                    structure_name, structure, chat_log.llm_api
+                ),
+            )
 
         coordinator = self.entry.runtime_data
         client = coordinator.client
