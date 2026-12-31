@@ -1,16 +1,12 @@
 """Base entity for LiteLLM."""
 
-import base64
 from collections.abc import AsyncGenerator, Callable
 import json
-from mimetypes import guess_file_type
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import openai
 from openai.types.chat import (
     ChatCompletionAssistantMessageParam,
-    ChatCompletionContentPartImageParam,
     ChatCompletionFunctionToolParam,
     ChatCompletionMessage,
     ChatCompletionMessageFunctionToolCallParam,
@@ -20,72 +16,21 @@ from openai.types.chat import (
     ChatCompletionUserMessageParam,
 )
 from openai.types.chat.chat_completion_message_function_tool_call_param import Function
-from openai.types.shared_params import FunctionDefinition, ResponseFormatJSONSchema
-from openai.types.shared_params.response_format_json_schema import JSONSchema
-import voluptuous as vol
+from openai.types.shared_params import FunctionDefinition
+from probatio import to_openapi
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_MODEL
-from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, llm
 from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from ._compat import to_openapi
 from .const import DOMAIN, LOGGER
 from .coordinator import LiteLLMConfigEntry, LiteLLMDataUpdateCoordinator
 
 MAX_TOOL_ITERATIONS = 10
-
-
-def _adjust_schema(schema: dict[str, Any]) -> None:
-    """Adjust the schema so every property is required and nullable.
-
-    Structured-output models generally require `strict` schemas where all
-    properties are listed in `required`; optional properties are expressed by
-    allowing `null`.
-    """
-    if schema["type"] == "object":
-        if "properties" not in schema:
-            return
-
-        if "required" not in schema:
-            schema["required"] = []
-
-        for prop, prop_info in schema["properties"].items():
-            _adjust_schema(prop_info)
-            if prop not in schema["required"]:
-                prop_info["type"] = [prop_info["type"], "null"]
-                schema["required"].append(prop)
-
-    elif schema["type"] == "array":
-        if "items" not in schema:
-            return
-
-        _adjust_schema(schema["items"])
-
-
-def _format_structured_output(
-    name: str, schema: vol.Schema, llm_api: llm.APIInstance | None
-) -> JSONSchema:
-    """Format the schema for the structured output response format."""
-    result: JSONSchema = {
-        "name": name,
-        "strict": True,
-    }
-    result_schema = to_openapi(
-        schema,
-        custom_serializer=(
-            llm_api.custom_serializer if llm_api else llm.selector_serializer
-        ),
-    )
-
-    _adjust_schema(result_schema)
-
-    result["schema"] = result_schema
-    return result
 
 
 def _format_tool(
@@ -93,8 +38,10 @@ def _format_tool(
     custom_serializer: Callable[[Any], Any] | None,
 ) -> ChatCompletionFunctionToolParam:
     """Format tool specification."""
-    unsupported_keys = {"oneOf", "anyOf", "allOf"}
-    schema = to_openapi(tool.parameters, custom_serializer=custom_serializer)
+    unsupported_keys = {"oneOf", "anyOf", "allOf", "enum", "not"}
+    schema = to_openapi(
+        tool.parameters, custom_serializer=custom_serializer, openapi_version="3.1.0"
+    )
     schema = {k: v for k, v in schema.items() if k not in unsupported_keys}
 
     tool_spec = FunctionDefinition(
@@ -115,7 +62,9 @@ def _convert_content_to_chat_message(
         return ChatCompletionToolMessageParam(
             role="tool",
             tool_call_id=content.tool_call_id,
-            content=json_dumps(content.tool_result),
+            content=json_dumps(
+                {"data": content.result.data, "error": content.result.error}
+            ),
         )
 
     role: Literal["user", "assistant", "system"] = content.role
@@ -176,43 +125,6 @@ async def _transform_response(
     yield data
 
 
-async def async_prepare_files_for_prompt(
-    hass: HomeAssistant, files: list[tuple[Path, str | None]]
-) -> list[ChatCompletionContentPartImageParam]:
-    """Append files to a prompt.
-
-    Caller needs to ensure that the files are allowed.
-    """
-
-    def append_files_to_content() -> list[ChatCompletionContentPartImageParam]:
-        content: list[ChatCompletionContentPartImageParam] = []
-
-        for file_path, mime_type in files:
-            if not file_path.exists():
-                raise HomeAssistantError(f"`{file_path}` does not exist")
-
-            if mime_type is None:
-                mime_type = guess_file_type(file_path)[0]
-
-            if not mime_type or not mime_type.startswith(("image/", "application/pdf")):
-                raise HomeAssistantError(
-                    "Only images and PDF are supported by the OpenAI-compatible API, "
-                    f"`{file_path}` is not an image file or PDF"
-                )
-
-            base64_file = base64.b64encode(file_path.read_bytes()).decode("utf-8")
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime_type};base64,{base64_file}"},
-                }
-            )
-
-        return content
-
-    return await hass.async_add_executor_job(append_files_to_content)
-
-
 class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
     """Base entity for LiteLLM."""
 
@@ -234,8 +146,6 @@ class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
     async def _async_handle_chat_log(
         self,
         chat_log: conversation.ChatLog,
-        structure_name: str | None = None,
-        structure: vol.Schema | None = None,
     ) -> None:
         """Generate an answer for the chat log."""
         model_args = {
@@ -259,33 +169,6 @@ class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
             if (m := _convert_content_to_chat_message(content))
         ]
 
-        last_content = chat_log.content[-1]
-
-        # Handle attachments by adding them to the last user message
-        if last_content.role == "user" and last_content.attachments:
-            last_message: ChatCompletionMessageParam = model_args["messages"][-1]
-            assert last_message["role"] == "user" and isinstance(
-                last_message["content"], str
-            )
-            files = await async_prepare_files_for_prompt(
-                self.hass,
-                [(a.path, a.mime_type) for a in last_content.attachments],
-            )
-            last_message["content"] = [
-                {"type": "text", "text": last_message["content"]},
-                *files,
-            ]
-
-        if structure:
-            if TYPE_CHECKING:
-                assert structure_name is not None
-            model_args["response_format"] = ResponseFormatJSONSchema(
-                type="json_schema",
-                json_schema=_format_structured_output(
-                    structure_name, structure, chat_log.llm_api
-                ),
-            )
-
         coordinator = self.entry.runtime_data
         client = coordinator.client
 
@@ -295,19 +178,23 @@ class LiteLLMEntity(CoordinatorEntity[LiteLLMDataUpdateCoordinator]):
             except (openai.AuthenticationError, openai.PermissionDeniedError) as err:
                 # Re-check so the proxy is marked unavailable for the auth failure.
                 await coordinator.async_request_refresh()
+                # pylint: disable-next=home-assistant-log-and-raise
                 LOGGER.error("Error talking to API: %s", err)
                 raise HomeAssistantError("Error talking to API") from err
             except openai.APIConnectionError as err:
                 coordinator.mark_connection_error()
+                # pylint: disable-next=home-assistant-log-and-raise
                 LOGGER.error("Error talking to API: %s", err)
                 raise HomeAssistantError("Error talking to API") from err
             except openai.OpenAIError as err:
                 # Reachable but the request failed; keep the entity available.
                 coordinator.async_set_updated_data(None)
+                # pylint: disable-next=home-assistant-log-and-raise
                 LOGGER.error("Error talking to API: %s", err)
                 raise HomeAssistantError("Error talking to API") from err
 
             if not result.choices:
+                # pylint: disable-next=home-assistant-log-and-raise
                 LOGGER.error("API returned empty choices")
                 raise HomeAssistantError("API returned empty response")
 

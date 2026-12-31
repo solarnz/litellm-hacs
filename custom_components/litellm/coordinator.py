@@ -1,8 +1,15 @@
 """Coordinator for the LiteLLM integration."""
 
 from datetime import timedelta
+from typing import override
 
 from openai import AsyncOpenAI, AuthenticationError, OpenAIError, PermissionDeniedError
+
+# The client imports its resources lazily on first use, which would happen
+# inside the event loop. Import them with the integration instead.
+from openai.resources.audio import AsyncAudio  # noqa: F401
+from openai.resources.chat import AsyncChat  # noqa: F401
+from openai.resources.decisions import AsyncDecisions  # noqa: F401
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_URL
@@ -11,7 +18,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.httpx_client import get_async_client
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import LOGGER, OPENCODE_SESSION_ID, PLACEHOLDER_API_KEY
+from .const import LOGGER, PLACEHOLDER_API_KEY
 
 # Ping the proxy hourly while it is reachable, and back off to once a minute
 # while it is down so entities recover quickly once it returns.
@@ -40,9 +47,9 @@ class LiteLLMDataUpdateCoordinator(DataUpdateCoordinator[None]):
             base_url=config_entry.data[CONF_URL],
             api_key=config_entry.data.get(CONF_API_KEY) or PLACEHOLDER_API_KEY,
             http_client=get_async_client(hass),
-            default_headers={"x-opencode-session": OPENCODE_SESSION_ID},
         )
 
+    @override
     async def _async_update_data(self) -> None:
         """Ping the proxy to confirm it is reachable and authenticated."""
         self.update_interval = UPDATE_INTERVAL_DISCONNECTED
@@ -56,6 +63,7 @@ class LiteLLMDataUpdateCoordinator(DataUpdateCoordinator[None]):
         self.update_interval = UPDATE_INTERVAL_CONNECTED
 
     @callback
+    @override
     def async_set_updated_data(self, data: None) -> None:
         """Manually update data and reset to the connected interval."""
         self.update_interval = UPDATE_INTERVAL_CONNECTED
